@@ -87,8 +87,13 @@ impl<T> Momentum<T> {
     }
 
     /// Fingers back on the touchpad, a click, a wheel, the pointer leaving:
-    /// the coast ends where it is. Returns its timer to remove.
+    /// the coast ends where it is. Returns its timer to remove. A scroll in
+    /// progress is left alone: fingers that pause mid-swipe report a hold,
+    /// and the gesture still has to end when they lift.
     pub(super) fn cancel(&mut self) -> Option<T> {
+        if !matches!(self, Self::Coasting { .. }) {
+            return None;
+        }
         match std::mem::replace(self, Self::Idle) {
             Self::Coasting { timer, .. } => Some(timer),
             Self::Idle | Self::Tracking(_) => None,
@@ -349,6 +354,16 @@ mod tests {
         assert_eq!(both, Edge::BeginsAndEnds);
         assert!(both.begins() && both.ends());
         assert!(!Edge::Ends.begins());
+    }
+
+    #[test]
+    fn a_pause_mid_swipe_keeps_the_scroll_going() {
+        let now = Instant::now();
+        let mut momentum = tracked(&SWIPE);
+        // A hold reported while the fingers pause, or a stray click.
+        assert_eq!(momentum.cancel(), None);
+        assert!(momentum.is_tracking());
+        assert!(momentum.lift(142, now).is_some());
     }
 
     #[test]
