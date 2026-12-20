@@ -1783,6 +1783,7 @@ impl FramePacer {
 
 fn minimum_frame_interval(
     should_throttle: bool,
+    high_rate_input: bool,
     inactive_without_high_rate_input: bool,
     inactive_frame_interval: Option<Duration>,
     low_power_frame_interval: Option<Duration>,
@@ -1796,7 +1797,11 @@ fn minimum_frame_interval(
 
     [
         inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
-        low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
+        // QUILL: not while input comes at a high rate. A touchpad scroll
+        // (and its coast) capped at the power-saver rate judders; it is short,
+        // so it keeps the display's rate. The thermal limit still holds.
+        low_power_frame_interval
+            .filter(|_| power_mode == crate::PowerMode::LowPower && !high_rate_input),
         thermal_frame_interval.filter(|_| {
             matches!(
                 thermal_state,
@@ -2386,6 +2391,7 @@ impl Window {
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
+                    high_rate_input,
                     inactive_without_high_rate_input,
                     inactive_frame_interval,
                     low_power_frame_interval,
@@ -10600,6 +10606,7 @@ mod tests {
                 super::minimum_frame_interval(
                     true,
                     false,
+                    false,
                     options.inactive_frame_interval,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
@@ -10612,6 +10619,7 @@ mod tests {
                 super::minimum_frame_interval(
                     true,
                     false,
+                    false,
                     options.inactive_frame_interval,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
@@ -10621,6 +10629,27 @@ mod tests {
                 Some(thermal_interval),
             );
         }
+    }
+
+    #[test]
+    fn high_rate_input_lifts_only_the_power_saver_limit() {
+        let low_power = Some(Duration::from_micros(33_333));
+        let thermal = Some(Duration::from_micros(16_667));
+        let limit = |high_rate_input, thermal_state| {
+            super::minimum_frame_interval(
+                true,
+                high_rate_input,
+                false,
+                None,
+                low_power,
+                thermal,
+                thermal_state,
+                crate::PowerMode::LowPower,
+            )
+        };
+        assert_eq!(limit(false, ThermalState::Nominal), low_power);
+        assert_eq!(limit(true, ThermalState::Nominal), None);
+        assert_eq!(limit(true, ThermalState::Serious), thermal);
     }
 
     #[test]
@@ -10639,6 +10668,7 @@ mod tests {
             assert_eq!(
                 super::minimum_frame_interval(
                     true,
+                    false,
                     true,
                     inactive,
                     low_power,
@@ -10651,6 +10681,7 @@ mod tests {
         }
         assert_eq!(
             super::minimum_frame_interval(
+                false,
                 false,
                 true,
                 long,
