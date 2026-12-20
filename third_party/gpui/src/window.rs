@@ -1791,27 +1791,19 @@ fn minimum_frame_interval(
     thermal_state: ThermalState,
     power_mode: crate::PowerMode,
 ) -> Option<Duration> {
-    if !should_throttle {
-        return None;
-    }
-
-    [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
-        // QUILL: not while input comes at a high rate. A touchpad scroll
-        // (and its coast) capped at the power-saver rate judders; it is short,
-        // so it keeps the display's rate. The thermal limit still holds.
-        low_power_frame_interval
-            .filter(|_| power_mode == crate::PowerMode::LowPower && !high_rate_input),
-        thermal_frame_interval.filter(|_| {
-            matches!(
-                thermal_state,
-                ThermalState::Critical | ThermalState::Serious
-            )
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
+    crate::frame_limit::minimum_frame_interval(
+        should_throttle,
+        high_rate_input,
+        inactive_without_high_rate_input,
+        inactive_frame_interval,
+        low_power_frame_interval,
+        thermal_frame_interval,
+        power_mode == crate::PowerMode::LowPower,
+        matches!(
+            thermal_state,
+            ThermalState::Critical | ThermalState::Serious
+        ),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2371,7 +2363,8 @@ impl Window {
                     .log_err();
 
                 // Keep presenting briefly after high-rate input to prevent display
-                // underclocking, but subject to the same power limits as redraws.
+                // underclocking, bypassing the `LowPower` limit while thermal
+                // limits still apply.
                 let now = Instant::now();
                 let high_rate_input = input_rate_tracker.borrow().is_high_rate(now);
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
