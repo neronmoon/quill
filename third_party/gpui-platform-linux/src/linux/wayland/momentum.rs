@@ -86,10 +86,10 @@ impl<T> Momentum<T> {
         *self = Self::Coasting { fling, timer };
     }
 
-    /// Fingers back on the touchpad, a click, a wheel, the pointer leaving:
-    /// the coast ends where it is. Returns its timer to remove. A scroll in
-    /// progress is left alone: fingers that pause mid-swipe report a hold,
-    /// and the gesture still has to end when they lift.
+    /// Fingers back on the touchpad, a click, or a wheel: the coast ends where
+    /// it is. Returns its timer to remove. A scroll in progress is left alone:
+    /// fingers that pause mid-swipe report a hold, and the gesture still has
+    /// to end when they lift.
     pub(super) fn cancel(&mut self) -> Option<T> {
         if !matches!(self, Self::Coasting { .. }) {
             return None;
@@ -97,6 +97,17 @@ impl<T> Momentum<T> {
         match std::mem::replace(self, Self::Idle) {
             Self::Coasting { timer, .. } => Some(timer),
             Self::Idle | Self::Tracking(_) => None,
+        }
+    }
+
+    /// The pointer left the surface: drop any coast timer and abandon any
+    /// scroll in progress, returning whether a scroll was being tracked and
+    /// any coast timer to remove.
+    pub(super) fn reset(&mut self) -> (bool, Option<T>) {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => (false, None),
+            Self::Tracking(_) => (true, None),
+            Self::Coasting { timer, .. } => (false, Some(timer)),
         }
     }
 
@@ -198,7 +209,7 @@ impl Fling {
     /// Chromium's `FlingCurve` constructor, for a velocity in units per second.
     fn new(velocity: Point<f64>, now: Instant) -> Option<Self> {
         let max_speed = velocity.x.abs().max(velocity.y.abs());
-        if max_speed < MIN_FLING_SPEED {
+        if !velocity.x.is_finite() || !velocity.y.is_finite() || max_speed < MIN_FLING_SPEED {
             return None;
         }
         let start_speed = max_speed.min(curve_velocity(0.));
@@ -207,7 +218,7 @@ impl Fling {
             started: now,
             time_offset,
             position_offset: curve_position(time_offset),
-            ratio: point(velocity.x / start_speed, velocity.y / start_speed),
+            ratio: point(velocity.x / max_speed, velocity.y / max_speed),
             emitted: 0.,
         })
     }
@@ -371,5 +382,89 @@ mod tests {
         let now = Instant::now();
         let fling = Fling::new(point(-600., 300.), now).expect("flings");
         assert_eq!(fling.ratio, point(-1., 0.5));
+    }
+
+    #[test]
+    fn speed_above_curve_cap_preserves_cap_and_normalized_ratio() {
+        let now = Instant::now();
+        let cap = curve_velocity(0.);
+        let expected_total = curve_position(curve_time_at_velocity(0.)) - curve_position(0.);
+
+        // Single-axis overspeed: ratio must stay within [-1, 1] and distance matches the cap.
+        let fling = Fling::new(point(0., cap * 2.5), now).expect("overspeed flings");
+        assert_eq!(fling.ratio, point(0., 1.));
+        assert_eq!(fling.time_offset, 0.);
+        let mut momentum = Momentum::<u8>::default();
+        momentum.coast(fling, 0);
+        let (total, _) = coast_total(&mut momentum, now, Duration::from_millis(2));
+        assert!(
+            (f64::from(total) - expected_total).abs() < 1.,
+            "{total} vs {expected_total}"
+        );
+
+        // Diagonal overspeed: dominant axis is ±1.0 and minor axis is scaled proportionally.
+        let fling = Fling::new(point(-cap * 4., cap * 2.), now).expect("diagonal overspeed flings");
+        assert_eq!(fling.ratio, point(-1., 0.5));
+        assert!(fling.ratio.x.abs() <= 1.0 && fling.ratio.y.abs() <= 1.0);
+        let mut momentum = Momentum::<u8>::default();
+        momentum.coast(fling, 0);
+        let (mut total_x, mut total_y, mut at) = (0.0f32, 0.0f32, now);
+        loop {
+            at += Duration::from_millis(2);
+            match momentum.step(at) {
+                Some(Step::Scroll(d)) => {
+                    total_x += d.x;
+                    total_y += d.y;
+                }
+                Some(Step::Last(d)) => {
+                    total_x += d.x;
+                    total_y += d.y;
+                    break;
+                }
+                None => panic!("not coasting"),
+            }
+        }
+        assert!(
+            (f64::from(total_x) + expected_total).abs() < 1.,
+            "{total_x} vs {}",
+            -expected_total
+        );
+        assert!(
+            (f64::from(total_y) - expected_total * 0.5).abs() < 1.,
+            "{total_y} vs {}",
+            expected_total * 0.5
+        );
+    }
+
+    #[test]
+    fn non_finite_velocities_do_not_fling() {
+        let now = Instant::now();
+        for velocity in [
+            point(f64::NAN, 500.),
+            point(500., f64::NAN),
+            point(f64::NAN, f64::NAN),
+            point(f64::INFINITY, 0.),
+            point(0., f64::NEG_INFINITY),
+            point(f64::NEG_INFINITY, f64::INFINITY),
+        ] {
+            assert!(Fling::new(velocity, now).is_none(), "velocity {velocity:?}");
+        }
+    }
+
+    #[test]
+    fn reset_abandons_tracking_and_coast_while_cancel_keeps_tracking() {
+        let now = Instant::now();
+        let mut momentum = tracked(&SWIPE);
+        assert_eq!(momentum.cancel(), None);
+        assert!(momentum.is_tracking());
+        assert_eq!(momentum.reset(), (true, None));
+        assert!(matches!(momentum, Momentum::Idle));
+        assert!(!momentum.is_tracking());
+
+        let mut momentum = tracked(&SWIPE);
+        let fling = momentum.lift(142, now).expect("flings");
+        momentum.coast(fling, 9);
+        assert_eq!(momentum.reset(), (false, Some(9)));
+        assert!(matches!(momentum, Momentum::Idle));
     }
 }

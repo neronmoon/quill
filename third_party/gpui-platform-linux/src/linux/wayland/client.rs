@@ -2754,10 +2754,28 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
-                stop_coast(&mut state);
+                // QUILL: leaving the surface ends both a coast and any scroll
+                // in progress so the next scroll after re-entering starts with
+                // `TouchPhase::Started` and stale samples cannot leak across.
+                let (was_tracking, timer) = state.momentum.reset();
+                if let Some(timer) = timer {
+                    state.loop_handle.remove(timer);
+                }
+                let pending_begin = state.scroll_edge.take().is_some_and(Edge::begins);
+                state.continuous_scroll_delta = None;
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
+                    let position = state.mouse_location.unwrap();
+                    let ended_scroll = (was_tracking && !pending_begin).then(|| {
+                        PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(Point::default()),
+                            modifiers: state.modifiers,
+                            touch_phase: TouchPhase::Ended,
+                            source: ScrollSource::Pointer,
+                        })
+                    });
                     let input = PlatformInput::MouseExited(MouseExitEvent {
-                        position: state.mouse_location.unwrap(),
+                        position,
                         pressed_button: state.button_pressed,
                         modifiers: state.modifiers,
                     });
@@ -2767,6 +2785,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
+                    if let Some(ended) = ended_scroll {
+                        focused_window.handle_input(ended);
+                    }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
                 }
